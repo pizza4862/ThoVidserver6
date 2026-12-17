@@ -15,8 +15,6 @@ const os = require("os");
 const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
 
-// A single unexpected error must not take down every upload and live stream on
-// this instance (Render would answer 502 to everything while it restarts).
 process.on("unhandledRejection", reason => console.error("UNHANDLED REJECTION:", reason?.stack || reason));
 process.on("uncaughtException", error => console.error("UNCAUGHT EXCEPTION:", error?.stack || error));
 
