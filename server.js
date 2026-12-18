@@ -15,6 +15,8 @@ const os = require("os");
 const WebSocket = require("ws");
 const firebaseAdmin = require("firebase-admin");
 
+// A single unexpected error must not take down every upload and live stream on
+// this instance (Render would answer 502 to everything while it restarts).
 process.on("unhandledRejection", reason => console.error("UNHANDLED REJECTION:", reason?.stack || reason));
 process.on("uncaughtException", error => console.error("UNCAUGHT EXCEPTION:", error?.stack || error));
 
@@ -237,10 +239,8 @@ function cleanup(file) {
     }
 }
 
-// Keep video processing inside the memory budget of Render's small instances.
-// Probe codecs first: browser-compatible MP4 files are uploaded unchanged, compatible
-// codecs in other containers are remuxed without decoding, and only incompatible
-// files are transcoded (with a 1280px maximum dimension).
+// Reads ffmpeg's stream list. Ignores cover-art "attached pic" streams, which
+// used to be mistaken for the real video and broke the codec/size detection.
 function probeVideoStreams(inputPath) {
     return new Promise((resolve, reject) => {
         if (!ffmpegPath) {
@@ -258,7 +258,7 @@ function probeVideoStreams(inputPath) {
             reject(new Error("FFmpeg video inspection timed out after 2 minutes."));
         }, 2 * 60 * 1000);
         child.stderr.on("data", chunk => {
-            output = (output + chunk.toString()).slice(-16000);
+            output = (output + chunk.toString()).slice(-32000);
         });
         child.once("error", error => {
             if (settled) return;
@@ -270,13 +270,19 @@ function probeVideoStreams(inputPath) {
             if (settled) return;
             settled = true;
             clearTimeout(timeout);
-            const videoCodec = output.match(/\bVideo:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
-            const audioCodec = output.match(/\bAudio:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
-            const pixelFormat = output.match(/\b(yuv420p10le|yuvj420p|yuv422p|yuv444p|p010le|yuv420p)\b/i)?.[1]?.toLowerCase() || null;
-            const dimensions = output.match(/\b(\d{2,5})x(\d{2,5})\b/);
+            const lines = output.split(/\r?\n/);
+            const videoLine = lines.find(l => /Stream #\S+.*:\s*Video:/i.test(l) && !/attached pic/i.test(l)) || "";
+            const audioLine = lines.find(l => /Stream #\S+.*:\s*Audio:/i.test(l)) || "";
+
+            const videoCodec = videoLine.match(/Video:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
+            const audioCodec = audioLine.match(/Audio:\s*([a-zA-Z0-9_]+)/i)?.[1]?.toLowerCase() || null;
+            const profile = videoLine.match(/Video:\s*[a-zA-Z0-9_]+\s*\(([^)]+)\)/i)?.[1]?.toLowerCase() || null;
+
+            const cleaned = videoLine.replace(/\[[^\]]*\]/g, "");
+            const pixelFormat = cleaned.match(/,\s*(yuvj?4\d\dp\w*|nv\d+\w*|p010\w*|gbrp\w*|rgb\w*|bgr\w*|gray\w*|pal8)\b/i)?.[1]?.toLowerCase() || null;
+            const dimensions = cleaned.match(/,\s*(\d{2,5})x(\d{2,5})/);
             const width = dimensions ? Number(dimensions[1]) : null;
             const height = dimensions ? Number(dimensions[2]) : null;
-            const profile = output.match(/\bVideo:\s*[a-zA-Z0-9_]+\s*\(([^)]+)\)/i)?.[1]?.toLowerCase() || null;
             resolve({ videoCodec, audioCodec, pixelFormat, width, height, profile });
         });
     });
@@ -396,85 +402,97 @@ function runFfmpeg(args, outputPath, mode) {
     });
 }
 
+// Converts ANY video file to a browser-playable MP4 (H.264 + AAC, faststart).
+//  1. Already a proper MP4 (H.264/AAC, fast-start)  -> used as-is (no quality loss)
+//  2. H.264 in another container / other audio       -> fast remux, audio -> AAC
+//  3. Anything else (mov/hevc/vp9/avi/mkv/wmv/...)   -> full transcode to H.264/AAC
+//  If the fast remux fails for any reason, it automatically falls back to the
+//  full transcode. A transcode that fails is retried once with error-tolerant flags.
 async function convertVideoToMp4(inputPath, priority = 1) {
-    const processingStartedAt = Date.now();
+    const startedAt = Date.now();
     const inputBytes = fs.existsSync(inputPath) ? fs.statSync(inputPath).size : 0;
-    console.log("VIDEO PROCESSING START:", { file:path.basename(inputPath), bytes:inputBytes });
+    console.log("VIDEO PROCESSING START:", { file: path.basename(inputPath), bytes: inputBytes });
     if (!ffmpegPath) throw new Error("FFmpeg is unavailable. Install the ffmpeg-static dependency and redeploy.");
 
     const outputPath = `${inputPath}.converted.mp4`;
-    let streams = { videoCodec:null, audioCodec:null, pixelFormat:null, width:null, height:null, profile:null };
+    let streams = { videoCodec: null, audioCodec: null, pixelFormat: null, width: null, height: null, profile: null };
+    let probed = true;
     try { streams = await probeVideoStreams(inputPath); }
-    catch (error) { console.warn("Video probe failed; using safe conversion:", error.message); }
+    catch (error) { probed = false; console.warn("Video probe failed; using full conversion:", error.message); }
 
-    // H.264 8-bit 4:2:0 is already browser-compatible. Do not cap it at 1080p:
-    // a forced 1280px transcode was needlessly making large uploads take ages
-    // and reducing their resolution/quality.
-    if (!streams.videoCodec) {
+    if (probed && !streams.videoCodec) {
         const noVideo = new Error("The uploaded file does not contain a readable video stream. Please choose a video file.");
         noVideo.nonRetryable = true;
         throw noVideo;
     }
-    const h264Video = streams.videoCodec === "h264" &&
-        streams.pixelFormat === "yuv420p" &&
-        !/10|high 10|high 4:2:2|high 4:4:4/i.test(streams.profile || "");
-    const hasAudio = !!streams.audioCodec;
-    const aacAudio = !hasAudio || streams.audioCodec === "aac";
 
-    if (h264Video && aacAudio &&
+    const h264Video = streams.videoCodec === "h264" &&
+        (streams.pixelFormat === "yuv420p" || !streams.pixelFormat) &&
+        !/10|high 10|high 4:2:2|high 4:4:4/i.test(streams.profile || "");
+    const hasAudio = !!streams.audioCodec || !probed;
+    const aacAudio = !streams.audioCodec || streams.audioCodec === "aac";
+
+    // 1. Already a clean MP4: nothing to convert.
+    if (probed && h264Video && aacAudio &&
         path.extname(inputPath).toLowerCase() === ".mp4" &&
         hasFastStartMp4(inputPath)) {
-        console.log("VIDEO PROCESSING COMPLETE:", {
-            mode:"original-file-passthrough",
-            seconds:Math.round((Date.now()-processingStartedAt)/1000),
-            bytes:inputBytes
-        });
+        console.log("VIDEO PROCESSING COMPLETE:", { mode: "already-mp4", seconds: Math.round((Date.now() - startedAt) / 1000) });
         return inputPath;
     }
 
-    // Preserve the original H.264 video bit-for-bit. If only the container or
-    // audio codec is incompatible, remux/copy the video and convert audio only.
-    if (h264Video) {
-        await runFfmpeg([
-            "-y", "-i", inputPath,
-            "-map", "0:v:0", "-map", "0:a:0?",
-            "-c:v", "copy",
-            ...(aacAudio ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "160k"]),
-            "-movflags", "+faststart",
-            "-f", "mp4", outputPath
-        ], outputPath, "quality-preserving H.264 remux");
-        console.log("VIDEO PROCESSING COMPLETE:", {
-            mode:"h264-video-copy",
-            seconds:Math.round((Date.now()-processingStartedAt)/1000),
-            outputBytes:fs.statSync(outputPath).size
-        });
-        return outputPath;
+    // 2. H.264 video: rewrap into MP4 without re-encoding the picture.
+    if (probed && h264Video) {
+        try {
+            await runFfmpeg([
+                "-y", "-hide_banner", "-loglevel", "warning",
+                "-fflags", "+genpts",
+                "-i", inputPath,
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-sn", "-dn",
+                "-c:v", "copy",
+                ...(aacAudio ? ["-c:a", "copy"] : ["-c:a", "aac", "-b:a", "160k", "-ac", "2"]),
+                "-avoid_negative_ts", "make_zero",
+                "-movflags", "+faststart",
+                "-f", "mp4", outputPath
+            ], outputPath, "H.264 remux to MP4");
+            console.log("VIDEO PROCESSING COMPLETE:", {
+                mode: "remux-to-mp4", seconds: Math.round((Date.now() - startedAt) / 1000),
+                outputBytes: fs.statSync(outputPath).size
+            });
+            return outputPath;
+        } catch (remuxError) {
+            console.warn("Remux failed, falling back to full conversion:", remuxError.message.slice(0, 300));
+            cleanup(outputPath);
+        }
     }
 
-    // Only genuinely incompatible video codecs need video encoding. Keep the
-    // source dimensions (no 1280px downscale) and use a fast, high-quality
-    // encode instead of the previous CRF 25 low-resolution conversion.
-    const args = [
+    // 3. Full conversion to H.264 + AAC. Works for any input format.
+    const buildArgs = tolerant => [
         "-y", "-hide_banner", "-loglevel", "warning",
-        // Let FFmpeg use the CPU quota Render actually grants this instance.
-        // Forcing one encoder/filter thread made long videos needlessly slow.
+        ...(tolerant ? ["-err_detect", "ignore_err", "-fflags", "+genpts+discardcorrupt"] : ["-fflags", "+genpts"]),
         "-i", inputPath,
         "-map", "0:v:0", "-map", "0:a:0?",
         "-sn", "-dn",
-        // H.264/yuv420p requires even dimensions. Some Chromebook/phone
-        // recordings have odd dimensions (e.g. 1365x767), which FFmpeg rejects.
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        // H.264/yuv420p needs even dimensions; also forces 8-bit 4:2:0.
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
         "-pix_fmt", "yuv420p",
-        ...(hasAudio ? ["-c:a", "aac", "-b:a", "160k"] : ["-an"]),
+        "-max_muxing_queue_size", "4096",
+        ...(hasAudio ? ["-c:a", "aac", "-b:a", "160k", "-ac", "2", "-ar", "48000"] : ["-an"]),
         "-movflags", "+faststart", "-f", "mp4", outputPath
     ];
-    // Only one libx264 encode at a time: it is the memory-hungry step.
-    await withEncodeLock(() => runFfmpeg(args, outputPath, "high-quality compatibility transcode"), priority);
+
+    try {
+        await withEncodeLock(() => runFfmpeg(buildArgs(false), outputPath, "convert to MP4"), priority);
+    } catch (firstError) {
+        console.warn("Conversion failed; retrying with error-tolerant settings:", firstError.message.slice(0, 300));
+        cleanup(outputPath);
+        await withEncodeLock(() => runFfmpeg(buildArgs(true), outputPath, "convert to MP4 (tolerant)"), priority);
+    }
+
     console.log("VIDEO PROCESSING COMPLETE:", {
-        mode:"compatibility-transcode",
-        seconds:Math.round((Date.now()-processingStartedAt)/1000),
-        outputBytes:fs.statSync(outputPath).size
+        mode: "full-conversion", seconds: Math.round((Date.now() - startedAt) / 1000),
+        outputBytes: fs.statSync(outputPath).size
     });
     return outputPath;
 }
@@ -1165,27 +1183,28 @@ async function processUploadJob(job) {
     const d = await getDrive();
 
     const videoName = `${path.basename(job.name, path.extname(job.name)) || "ThoVid-video"}.mp4`;
-
-    // Check Drive BEFORE transcoding: a retry can reuse a finished upload.
-    let videoMeta = await findExistingUpload(uploadId);
-    let folderId = videoMeta?.parents?.[0] || null;
-    let storedVideoSize = Number(videoMeta?.size) || 0;
     let dimensions = { width: 0, height: 0 };
 
+    // STEP 1: convert whatever was uploaded into an MP4 FIRST.
+    try { dimensions = await probeVideoStreams(paths.video); }
+    catch (probeError) { console.warn("Could not read source video dimensions:", probeError.message); }
+
+    paths.converted = await convertVideoToMp4(paths.video);
+    if (path.extname(paths.converted).toLowerCase() !== ".mp4" ||
+        !fs.existsSync(paths.converted) || fs.statSync(paths.converted).size < 1024) {
+        throw new Error("Video conversion did not produce a valid MP4 file.");
+    }
+    const storedVideoSize = fs.statSync(paths.converted).size;
+
+    // STEP 2: only now talk to Google Drive.
+    let videoMeta = await findExistingUpload(uploadId);
+    let folderId = videoMeta?.parents?.[0] || null;
+
     if (!videoMeta) {
-        try { dimensions = await probeVideoStreams(paths.video); }
-        catch (probeError) { console.warn("Could not read source video dimensions:", probeError.message); }
-
-        paths.converted = await convertVideoToMp4(paths.video);
-        if (path.extname(paths.converted).toLowerCase() !== ".mp4") {
-            throw new Error("Video conversion did not produce an MP4 file.");
-        }
-        storedVideoSize = fs.statSync(paths.converted).size;
-
         rememberUploadState(uploadId, { status: "saving" });
         folderId = await createOrFindVideoFolder(videoName, uploadId);
 
-        const startedAt = Date.now();
+        const uploadStartedAt = Date.now();
         console.log("DRIVE VIDEO UPLOAD START:", { uploadId, bytes: storedVideoSize });
         videoMeta = await driveCreateWithRetry(d, () => ({
             requestBody: {
@@ -1198,7 +1217,7 @@ async function processUploadJob(job) {
             fields: "id,name,mimeType,size,parents,appProperties"
         }), () => findExistingUpload(uploadId));
         console.log("DRIVE VIDEO UPLOAD COMPLETE:", {
-            uploadId, seconds: Math.round((Date.now() - startedAt) / 1000),
+            uploadId, seconds: Math.round((Date.now() - uploadStartedAt) / 1000),
             bytes: Number(videoMeta.size) || storedVideoSize
         });
         if (!videoMeta?.id) throw new Error("Google Drive did not return a video file ID.");
@@ -1579,38 +1598,15 @@ const driveMetadataCache = new Map();
 const DRIVE_METADATA_TTL_MS = 5 * 60 * 1000;
 const MAX_METADATA_CACHE_ENTRIES = 200;
 
-// Drive occasionally answers 429/5xx or resets a connection, especially while the
-// server is also downloading live-recording chunks. Retry those briefly instead of
-// failing the viewer's playback.
-function isDriveRateLimit(error) {
-    return /rate limit|quota|too many requests|userRateLimitExceeded/i.test(String(error?.message || ""));
-}
-async function withDriveRetry(task, attempts = 3) {
-    let lastError;
-    for (let attempt = 1; attempt <= attempts; attempt++) {
-        try {
-            return await task();
-        } catch (error) {
-            lastError = error;
-            const status = statusOf(error);
-            const transient = status === 429 || status >= 500 || !status ||
-                (status === 403 && isDriveRateLimit(error));
-            if (!transient || attempt === attempts) throw error;
-            await new Promise(resolve => setTimeout(resolve, 400 * attempt * attempt));
-        }
-    }
-    throw lastError;
-}
-
 async function getCachedDriveMetadata(d, fileId) {
     const now = Date.now();
     const cached = driveMetadataCache.get(fileId);
     if (cached && cached.expiresAt > now) return cached.data;
 
-    const result = await withDriveRetry(() => d.files.get({
+    const result = await d.files.get({
         fileId,
         fields: "id,name,mimeType,size,modifiedTime,capabilities(canDownload)"
-    }));
+    });
 
     const data = result.data;
     const size = Number(data.size || 0);
@@ -1714,30 +1710,17 @@ async function findVideoRecordByDriveId(fileId) {
     if (premiumVideoLookupInflight.has(key)) return premiumVideoLookupInflight.get(key);
 
     const lookup = (async () => {
+        const snap = await firebaseAdmin.database().ref("videos")
+            .orderByChild("driveFileId").equalTo(key).limitToFirst(1).get();
         let found = null;
-        try {
-            const snap = await firebaseAdmin.database().ref("videos")
-                .orderByChild("driveFileId").equalTo(key).limitToFirst(1).get();
-            snap.forEach(child => {
-                const video = child.val();
-                if (video && String(video.driveFileId || "") === key) {
-                    found = { key: child.key, ...video };
-                    return true;
-                }
-                return false;
-            });
-        } catch (queryError) {
-            // The indexed query was refused (for example by database rules). Fall back to
-            // the original full read so playback never breaks because of an optimisation.
-            console.warn("INDEXED VIDEO LOOKUP FAILED; using full read:", queryError.message);
-            const all = (await firebaseAdmin.database().ref("videos").get()).val() || {};
-            for (const [videoKey, video] of Object.entries(all)) {
-                if (video && String(video.driveFileId || "") === key) {
-                    found = { key: videoKey, ...video };
-                    break;
-                }
+        snap.forEach(child => {
+            const video = child.val();
+            if (video && String(video.driveFileId || "") === key) {
+                found = { key: child.key, ...video };
+                return true;
             }
-        }
+            return false;
+        });
         if (premiumVideoLookupCache.size >= 2000) {
             premiumVideoLookupCache.delete(premiumVideoLookupCache.keys().next().value);
         }
@@ -1840,13 +1823,13 @@ async function handleDriveStream(req, res, headOnly = false) {
 
         // One Google Drive media request per browser range. The stream is piped
         // directly; no temporary video file or whole-file buffering is used.
-        const result = await withDriveRetry(() => d.files.get(
+        const result = await d.files.get(
             { fileId, alt: "media" },
             {
                 responseType: "stream",
                 headers: { Range: `bytes=${start}-${end}` }
             }
-        ));
+        );
         upstream = result.data;
 
         if (req.aborted || res.destroyed) {
@@ -1869,67 +1852,20 @@ async function handleDriveStream(req, res, headOnly = false) {
         });
 
         if (!res.headersSent) {
-            const rateLimited = isDriveRateLimit(error) || status === 429;
             res.status(
-                rateLimited ? 503 :
                 status === 404 ? 404 :
                 status === 403 ? 403 :
                 status === 416 ? 416 : 502
-            ).set(rateLimited ? { "Retry-After": "5" } : {}).send(
-                rateLimited ? "Google Drive is temporarily rate-limiting this server. Try again in a few seconds." :
+            ).send(
                 status === 404 ? "Video not found in Google Drive." :
                 status === 403 ? "Google Drive denied access to this video." :
-                "Could not stream the requested video range from Google Drive. (" +
-                    String(error.message || "unknown error").slice(0, 200) + ")"
+                "Could not stream the requested video range from Google Drive."
             );
         } else {
             res.destroy();
         }
     }
 }
-
-// Diagnostic: open /debug/stream/<fileId> in a browser to see which step fails.
-// Returns only pass/fail and error text, never video data.
-app.get("/debug/stream/:fileId", async (req, res) => {
-    res.set("Cache-Control", "no-store");
-    const fileId = String(req.params.fileId || "").trim();
-    const report = { fileId, server: req.get("host"), uptimeSeconds: Math.round(process.uptime()), steps: {} };
-    const step = async (name, task) => {
-        const started = Date.now();
-        try {
-            const detail = await task();
-            report.steps[name] = { ok: true, ms: Date.now() - started, ...(detail || {}) };
-        } catch (error) {
-            report.steps[name] = { ok: false, ms: Date.now() - started, status: statusOf(error) || null, error: String(error.message || error).slice(0, 300) };
-        }
-    };
-    if (!validFileId(fileId)) return res.status(400).json({ ...report, error: "Invalid file ID." });
-    await step("firebaseRecord", async () => {
-        const video = await findVideoRecordByDriveId(fileId);
-        return { found: !!video, premiumOnly: video?.premiumOnly === true, title: video ? String(video.title || "").slice(0, 80) : null };
-    });
-    let d = null;
-    await step("driveLogin", async () => { d = await getDrive(); });
-    if (d) {
-        await step("driveMetadata", async () => {
-            const meta = await withDriveRetry(() => d.files.get({ fileId, fields: "id,name,mimeType,size,trashed,capabilities(canDownload)" }));
-            return { name: meta.data.name, mimeType: meta.data.mimeType, size: meta.data.size, trashed: meta.data.trashed === true, canDownload: meta.data.capabilities?.canDownload };
-        });
-        await step("driveFirstBytes", async () => {
-            const result = await withDriveRetry(() => d.files.get({ fileId, alt: "media" }, { responseType: "stream", headers: { Range: "bytes=0-1023" } }));
-            let bytes = 0;
-            await new Promise((resolve, reject) => {
-                result.data.on("data", chunk => { bytes += chunk.length; });
-                result.data.on("end", resolve);
-                result.data.on("error", reject);
-            });
-            return { bytesRead: bytes };
-        });
-    }
-    report.memoryMB = Math.round(process.memoryUsage().rss / 1048576);
-    report.activeLiveRenders = activeLiveRenders;
-    res.json(report);
-});
 
 app.get("/stream/:fileId", (req, res) => handleDriveStream(req, res, false));
 app.head("/stream/:fileId", (req, res) => handleDriveStream(req, res, true));
